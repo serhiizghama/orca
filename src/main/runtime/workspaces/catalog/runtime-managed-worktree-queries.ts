@@ -176,15 +176,17 @@ export class RuntimeManagedWorktreeQueries {
         pruneLineageForMissingRepoWorktrees(store, repo, scan.worktrees, scan.lineagePrune)
       }
     }
+    // Keep failed removals retryable; other prunable registrations stay hidden (#8389).
+    const liveWorktrees = scan.worktrees.filter((w) => !w.prunable || !!w.removalError)
     const matcher = createWorktreeVisibilitySourceMatcher(
-      [repo.path, ...scan.worktrees.map((worktree) => worktree.path)],
+      [repo.path, ...liveWorktrees.map((worktree) => worktree.path)],
       resolveCustomWorktreeVisibilitySources(repo, visibilityDefaults),
       resolveConfiguredWorktreeBasePaths(repo)
     )
     const expectedHostId = getRepoExecutionHostId(repo)
     const listed = readRuntimeListingMetadata(store, repo)
     const repoOwnerCount = listed.repoOwnerCount
-    const detected = scan.worktrees.map((gitWorktree) => {
+    const detected = liveWorktrees.map((gitWorktree) => {
       const id = `${repo.id}::${gitWorktree.path}`
       const meta = readWorktreeMetaForHost(store, id, expectedHostId) ?? listed.ownedMeta(id)
       const worktree = {

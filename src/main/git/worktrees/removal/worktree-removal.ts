@@ -23,6 +23,8 @@ import { bumpWorktreeScanGeneration, listWorktrees } from '../catalog/worktree-s
 import { invalidateSparseCheckoutState } from '../sparse-checkout/worktree-sparse-checkout-cache'
 import { runUnderWorktreeDeleteLimit } from './worktree-delete-limit'
 import { removeWindowsCheckout, usesNativeWindowsRemoval } from './windows-worktree-removal'
+import { listWorktreesStrict } from '../catalog/worktree-listing'
+import { isWorktreePathMissing } from '../../../workspaces/removal/worktree-removal-safety'
 import { runKeyedSerializedOperation } from '../../../../shared/concurrency/keyed-serialized-operations'
 
 const branchCleanupQueueByRepo = new Map<string, Promise<void>>()
@@ -80,10 +82,13 @@ async function performRemoveWorktree(
 
   // Avoid default deadlines during large deletes; preserve Windows long-path support used at creation.
   const longPathArgs = windowsLongPathGitArgs(repoPath)
-  const execOptions = {
+  const finalizationOptions = {
     ...gitExecOptions(repoPath, options),
     ...gitEnvWithoutYesNoPrompt(),
-    admissionExempt: true as const,
+    admissionExempt: true as const
+  }
+  const execOptions = {
+    ...finalizationOptions,
     ...(options.checkoutDeleteSignal ? { signal: options.checkoutDeleteSignal } : {})
   }
   const args = [...longPathArgs, 'worktree', 'remove']
@@ -95,12 +100,26 @@ async function performRemoveWorktree(
     // Inside the slot: a checkout swapped in while this request queued must still be refused.
     await options.beforeCheckoutDelete?.()
     if (usesNativeWindowsRemoval(worktreePath, options)) {
-      // Leave the now-missing admin record to Git's expiry; a follow-up `git worktree remove`
-      // could delete a checkout that reappears at the same path.
       await removeWindowsCheckout(repoPath, worktreePath, force, {
         ...options,
         knownRemovedWorktree: removedWorktree
       })
+      // Release only this administrative entry, and never override a newly acquired Git lock.
+      if (
+        (await listWorktreesStrict(repoPath, options)).some((row) =>
+          areWorktreePathsEqual(row.path, worktreePath)
+        )
+      ) {
+        if (!(await isWorktreePathMissing(worktreePath))) {
+          throw new Error(
+            `Worktree path appeared during deletion: ${worktreePath}. Retry deletion.`
+          )
+        }
+        await gitExecFileAsync(
+          [...longPathArgs, 'worktree', 'remove', '--force', '--', worktreePath],
+          finalizationOptions
+        )
+      }
     } else {
       await gitExecFileAsync(args, execOptions)
       await removeCheckoutLeftByGit(worktreePath, options)

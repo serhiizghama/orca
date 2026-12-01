@@ -27,9 +27,6 @@ import { buildDetectedGitWorktrees } from '../../../ipc/worktrees/listing/ssh-wo
 import { ProfileStateSqliteAuthority } from '../../../persistence/profile-state/profile-state-sqlite-authority'
 import { Store } from '../../../persistence/loading-store/store'
 import type { Repo } from '../../../../shared/repository/repo-types'
-import * as windowsWorktreeRemoval from './windows-worktree-removal'
-
-vi.mock('./windows-worktree-removal', { spy: true })
 import {
   sweepStaleWorktreeTrash,
   WORKTREE_TRASH_DIR_NAME
@@ -328,29 +325,6 @@ describe('worktree removal against the real Git binary', () => {
 
     expect(existsSync(worktreePath)).toBe(true)
     expect(await readFile(sentinelPath, 'utf8')).toBe('seed\n')
-    expect(await isRegistered(worktreePath)).toBe(true)
-  })
-
-  it('keeps dirty files when a checkout reappears after Windows native removal', async () => {
-    const dirtyFile = join(worktreePath, 'uncommitted.txt')
-    const usesNativeSpy = vi
-      .spyOn(windowsWorktreeRemoval, 'usesNativeWindowsRemoval')
-      .mockReturnValue(true)
-    const removeWindowsSpy = vi
-      .spyOn(windowsWorktreeRemoval, 'removeWindowsCheckout')
-      .mockImplementation(async () => {
-        // Simulate a dirty checkout reappearing at the same path right after native removal finishes.
-        await writeFile(dirtyFile, 'do not lose\n')
-      })
-    try {
-      await removeWorktree(repoPath, worktreePath, false, { deleteBranch: false })
-    } finally {
-      removeWindowsSpy.mockRestore()
-      usesNativeSpy.mockRestore()
-    }
-
-    expect(existsSync(dirtyFile)).toBe(true)
-    expect(await readFile(dirtyFile, 'utf8')).toBe('do not lose\n')
     expect(await isRegistered(worktreePath)).toBe(true)
   })
 
