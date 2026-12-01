@@ -43,6 +43,8 @@ export type ProviderRelayItemContinuation = {
 
 /** With no work open, a moved item this many lines quiet has ended. */
 const MOVED_QUIET_LINES = 256
+/** Safety cap on simultaneously tracked continuation rows if a stream omits item completions. */
+const MAX_MOVED_CONTINUATIONS = 256
 
 /**
  * The items open at an attach that replays from `cutThrough`: each one first seen past that point
@@ -72,8 +74,13 @@ export class RelayedProviderContinuation {
     this.awaited = new Set(resumable ? [...(cutKeys ?? [])].filter(awaits) : [])
   }
 
-  /** Extends this continuation across another held-output cut without losing active moved rows. */
-  extendCut(through: number): void {
+  /** Active moved item continuations currently tracked. */
+  get activeMovedCount(): number {
+    return this.moved.size
+  }
+
+  /** Extends this continuation across another held-output cut while retiring items completed or restarted in the dropped prefix. */
+  extendCut(through: number, droppedLines?: readonly string[]): void {
     this.cutThrough = Math.max(this.cutThrough, through)
     this.replayThrough = Math.max(this.replayThrough, through)
     this.open = null
@@ -83,6 +90,19 @@ export class RelayedProviderContinuation {
     this.started.clear()
     this.sinceMoved = 0
     this.pruned = false
+    if (droppedLines && (this.moved.size > 0 || this.continuedInPlace.size > 0)) {
+      for (const line of droppedLines) {
+        if (this.moved.size === 0 && this.continuedInPlace.size === 0) {
+          break
+        }
+        const item = this.hook.item(line)
+        if (item && (item.end || item.start)) {
+          this.moved.delete(item.key)
+          this.whole.delete(item.key)
+          this.continuedInPlace.delete(item.key)
+        }
+      }
+    }
   }
 
   private lastSeq = 0
@@ -159,6 +179,12 @@ export class RelayedProviderContinuation {
         this.started.delete(item.key)
         this.continuedInPlace.delete(item.key)
       } else if (named && !this.started.has(item.key) && !this.continuedInPlace.has(item.key)) {
+        if (this.continuedInPlace.size >= MAX_MOVED_CONTINUATIONS) {
+          const oldest = this.continuedInPlace.values().next().value
+          if (oldest !== undefined) {
+            this.continuedInPlace.delete(oldest)
+          }
+        }
         this.continuedInPlace.add(item.key)
         const cut = this.hook.cut?.(line)
         if (cut) {
@@ -176,9 +202,19 @@ export class RelayedProviderContinuation {
         return [line]
       }
       tag = `relay:${this.relayId}:${seq}`
+      if (this.moved.size >= MAX_MOVED_CONTINUATIONS) {
+        const oldest = this.moved.keys().next().value
+        if (oldest !== undefined) {
+          this.moved.delete(oldest)
+          this.whole.delete(oldest)
+        }
+      }
       this.moved.set(item.key, tag)
       this.whole.add(item.key)
       floor?.observe(seq, this.hook.start(line, tag))
+    } else {
+      this.moved.delete(item.key)
+      this.moved.set(item.key, tag)
     }
     this.sinceMoved = 0
     if (!item.follows) {
