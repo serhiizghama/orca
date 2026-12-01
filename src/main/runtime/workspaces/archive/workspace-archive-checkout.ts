@@ -9,10 +9,7 @@ import { listWorktreesStrict } from '../../../git/worktrees/catalog/worktree-lis
 import { areWorktreePathsEqual } from '../../../git/worktrees/catalog/worktree-path-comparison'
 import { addWorktree } from '../../../git/worktrees/creation/worktree-add'
 import { addSparseWorktree } from '../../../git/worktrees/creation/worktree-sparse-add'
-import {
-  localBranchExists,
-  removeMissingWorktreeRegistration
-} from '../../../git/worktrees/removal/worktree-removal'
+import { localBranchExists } from '../../../git/worktrees/removal/worktree-removal'
 import { staleExistingWorktreeGuidance } from '../../../workspaces/removal/local-worktree-removal-recovery'
 import {
   gitExecOptions,
@@ -137,19 +134,18 @@ export async function recreateArchivedCheckout(
   branch: string
 ): Promise<{ includeCopyWarning?: string }> {
   const gitOptions = getLocalProjectWorktreeGitOptions(store, repo)
-  let registered = await listWorktreesStrict(repo.path, gitOptions)
-  let atPath = registered.find((worktree) => areWorktreePathsEqual(worktree.path, path))
+  const registered = await listWorktreesStrict(repo.path, gitOptions)
+  const atPath = registered.find((worktree) => areWorktreePathsEqual(worktree.path, path))
+  let overrideMissingRegistration = false
   if (atPath) {
     if (await isLocalRuntimeWorktreePathMissing(atPath.path, gitOptions)) {
-      // A registration whose folder is gone would block `worktree add`; unregister only this path.
-      await removeMissingWorktreeRegistration(repo.path, atPath.path, gitOptions)
-      registered = await listWorktreesStrict(repo.path, gitOptions)
-      atPath = registered.find((worktree) => areWorktreePathsEqual(worktree.path, path))
+      // `git worktree add --force` replaces only this missing record and refuses if files reappear.
+      overrideMissingRegistration = true
     } else if (atPath.prunable) {
       throw new Error(staleExistingWorktreeGuidance(atPath.path))
     }
   }
-  if (atPath) {
+  if (atPath && !overrideMissingRegistration) {
     if (normalizeLocalBranchRef(atPath.branch) !== branch) {
       throw new Error(`Another checkout is already at ${path}.`)
     }
@@ -165,7 +161,11 @@ export async function recreateArchivedCheckout(
     }
     return materializeWorktreeContentPaths(repo, path, gitOptions, untimed)
   }
-  const holder = registered.find((worktree) => normalizeLocalBranchRef(worktree.branch) === branch)
+  const holder = registered.find(
+    (worktree) =>
+      (!overrideMissingRegistration || !areWorktreePathsEqual(worktree.path, path)) &&
+      normalizeLocalBranchRef(worktree.branch) === branch
+  )
   if (holder) {
     throw new Error(`Branch "${branch}" is checked out at ${holder.path}. Free it to restore.`)
   }
@@ -177,7 +177,11 @@ export async function recreateArchivedCheckout(
     worktreeId,
     getRepoExecutionHostId(repo)
   )?.sparseDirectories
-  const addOptions = { ...gitOptions, checkoutExistingBranch: true }
+  const addOptions = {
+    ...gitOptions,
+    checkoutExistingBranch: true,
+    ...(overrideMissingRegistration ? { force: true } : {})
+  }
   await (sparse?.length
     ? addSparseWorktree(repo.path, path, branch, sparse, undefined, false, addOptions)
     : addWorktree(repo.path, path, branch, undefined, false, false, addOptions))

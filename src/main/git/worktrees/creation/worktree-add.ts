@@ -238,7 +238,8 @@ async function performAddWorktree(
   // Wait for background removal ownership to end before reusing its path or branch.
   assertNoPendingWorktreeRemovalConflict(repoPath, { worktreePath, branch })
   let baseContext: WorktreeAddBaseContext | undefined
-  const args = [...windowsLongPathGitArgs(repoPath), 'worktree', 'add']
+  const forceArg = options.force ? ['--force'] : []
+  const args = [...windowsLongPathGitArgs(repoPath), 'worktree', 'add', ...forceArg]
   let effectiveBase: string | undefined
   if (options.trackRemoteBranch && !baseBranch) {
     throw new Error('Reuse branch requires a remote-tracking ref when the local branch is missing.')

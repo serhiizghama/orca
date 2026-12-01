@@ -258,16 +258,21 @@ export abstract class RuntimeWorkspaceCatalog extends OrcaRuntimeWithReadKittyFi
         (worktreeId) => readRuntimeWorktreeMetadata(store, repo, worktreeId) !== undefined
       )
     }
+    // Keep failed removals retryable; other prunable registrations stay hidden (#8389).
+    const hidePrunable = <T extends { prunable?: boolean; removalError?: string }>(rows: T[]) =>
+      rows.filter((gitWorktree) => !gitWorktree.prunable || !!gitWorktree.removalError)
     const listing =
       scan.ok && getRepoExecutionHostId(repo) === LOCAL_EXECUTION_HOST_ID
         ? {
             ok: true,
-            worktrees: await withUnregisteredRemovalCheckouts(
-              repo.id,
-              withoutInFlightWorktreeCreates(repo.id, scan.worktrees)
+            worktrees: hidePrunable(
+              await withUnregisteredRemovalCheckouts(
+                repo.id,
+                withoutInFlightWorktreeCreates(repo.id, scan.worktrees)
+              )
             )
           }
-        : scan
+        : { ...scan, worktrees: hidePrunable(scan.worktrees) }
     rememberRuntimeWorktreeListing(cached, listing)
     return listing
   }

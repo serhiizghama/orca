@@ -12,7 +12,8 @@ import { installRealWorkerThreadChildProcesses } from '../../../worker-thread-ch
 import { removeTree } from '../../../../shared/file-write/windows-transient-lock-removal'
 
 import { listWorktreesStrict } from '../catalog/worktree-listing'
-import { removeWorktree } from './worktree-removal'
+import { addWorktree } from '../creation/worktree-add'
+import { finishUnregisteredWorktreeRemoval, removeWorktree } from './worktree-removal'
 import {
   _queuedWorktreeDeletesForTests,
   runUnderWorktreeDeleteLimit,
@@ -22,6 +23,13 @@ import { assertWorktreeCleanForRemoval } from './worktree-removal-preflight'
 import { areWorktreePathsEqual } from '../catalog/worktree-path-comparison'
 import { isPrunableGitFileWorktree } from '../../../workspaces/removal/worktree-prunable-git-file'
 import { removeStaleLocalWorktreeRegistration } from '../../../workspaces/removal/local-worktree-removal-recovery'
+import { buildDetectedGitWorktrees } from '../../../ipc/worktrees/listing/ssh-worktree-fallback'
+import { ProfileStateSqliteAuthority } from '../../../persistence/profile-state/profile-state-sqlite-authority'
+import { Store } from '../../../persistence/loading-store/store'
+import type { Repo } from '../../../../shared/repository/repo-types'
+import * as windowsWorktreeRemoval from './windows-worktree-removal'
+
+vi.mock('./windows-worktree-removal', { spy: true })
 import {
   sweepStaleWorktreeTrash,
   WORKTREE_TRASH_DIR_NAME
@@ -251,7 +259,7 @@ describe('worktree removal against the real Git binary', () => {
     expect(existsSync(adminPath)).toBe(true)
   })
 
-  it('unregisters a missing worktree without pruning another unreachable worktree record', async () => {
+  it('hides a removed missing worktree without pruning another unreachable worktree record', async () => {
     const otherWorktreePath = join(workspaceRoot, 'repo', 'other-feature')
     await git(['worktree', 'add', '-q', otherWorktreePath, '-b', 'other-feature'], repoPath)
     const otherAdminPath = (await readFile(join(otherWorktreePath, '.git'), 'utf8'))
@@ -261,9 +269,8 @@ describe('worktree removal against the real Git binary', () => {
     await removeTree(otherWorktreePath)
     await removeTree(worktreePath)
 
-    const row = (await listWorktreesStrict(repoPath)).find((entry) =>
-      areWorktreePathsEqual(entry.path, worktreePath)
-    )
+    const listed = await listWorktreesStrict(repoPath)
+    const row = listed.find((entry) => areWorktreePathsEqual(entry.path, worktreePath))
     if (!row) {
       throw new Error('Missing stale registration')
     }
@@ -277,9 +284,96 @@ describe('worktree removal against the real Git binary', () => {
     })
 
     expect(result).toEqual({ preservedBranch: { branchName: 'feature', head: row.head } })
-    expect(await isRegistered(worktreePath)).toBe(false)
     expect(await isRegistered(otherWorktreePath)).toBe(true)
     expect(existsSync(otherAdminPath)).toBe(true)
+
+    const repo: Repo = {
+      id: 'repo-1',
+      path: repoPath,
+      displayName: 'repo',
+      badgeColor: '#000',
+      addedAt: 0
+    }
+    const authority = new ProfileStateSqliteAuthority(
+      join(scratchDir, 'profile-state.db'),
+      'worktree-removal-real-git-test'
+    )
+    try {
+      const store = new Store({
+        dataFile: join(scratchDir, 'orca-data.json'),
+        profileStateAuthority: authority
+      })
+      store.addRepo(repo)
+      const visible = buildDetectedGitWorktrees(store, repo, await listWorktreesStrict(repoPath))
+      expect(visible.some((entry) => areWorktreePathsEqual(entry.path, worktreePath))).toBe(false)
+      expect(visible.some((entry) => areWorktreePathsEqual(entry.path, repoPath))).toBe(true)
+    } finally {
+      authority.close()
+    }
+  })
+
+  it('keeps files when a clean checkout reappears during missing-worktree cleanup', async () => {
+    const head = (await git(['rev-parse', 'HEAD'], worktreePath)).trim()
+    const sentinelPath = join(worktreePath, 'seed.txt')
+    expect(existsSync(sentinelPath)).toBe(true)
+
+    await finishUnregisteredWorktreeRemoval(
+      repoPath,
+      worktreePath,
+      { name: 'feature', head },
+      async () => {
+        // Simulate a clean checkout already back at the path by the time cleanup runs.
+      }
+    )
+
+    expect(existsSync(worktreePath)).toBe(true)
+    expect(await readFile(sentinelPath, 'utf8')).toBe('seed\n')
+    expect(await isRegistered(worktreePath)).toBe(true)
+  })
+
+  it('keeps dirty files when a checkout reappears after Windows native removal', async () => {
+    const dirtyFile = join(worktreePath, 'uncommitted.txt')
+    const usesNativeSpy = vi
+      .spyOn(windowsWorktreeRemoval, 'usesNativeWindowsRemoval')
+      .mockReturnValue(true)
+    const removeWindowsSpy = vi
+      .spyOn(windowsWorktreeRemoval, 'removeWindowsCheckout')
+      .mockImplementation(async () => {
+        // Simulate a dirty checkout reappearing at the same path right after native removal finishes.
+        await writeFile(dirtyFile, 'do not lose\n')
+      })
+    try {
+      await removeWorktree(repoPath, worktreePath, false, { deleteBranch: false })
+    } finally {
+      removeWindowsSpy.mockRestore()
+      usesNativeSpy.mockRestore()
+    }
+
+    expect(existsSync(dirtyFile)).toBe(true)
+    expect(await readFile(dirtyFile, 'utf8')).toBe('do not lose\n')
+    expect(await isRegistered(worktreePath)).toBe(true)
+  })
+
+  it('restores a missing registration with worktree add --force and refuses if a checkout reappeared', async () => {
+    await removeTree(worktreePath)
+    expect(existsSync(worktreePath)).toBe(false)
+    expect(await isRegistered(worktreePath)).toBe(true)
+
+    await addWorktree(repoPath, worktreePath, 'feature', undefined, false, false, {
+      checkoutExistingBranch: true,
+      force: true
+    })
+    expect(existsSync(join(worktreePath, 'seed.txt'))).toBe(true)
+    expect(await isRegistered(worktreePath)).toBe(true)
+
+    // If a checkout is already present at the path, `--force` refuses and keeps its files intact.
+    await expect(
+      addWorktree(repoPath, worktreePath, 'feature', undefined, false, false, {
+        checkoutExistingBranch: true,
+        force: true
+      })
+    ).rejects.toThrow(/already exists/i)
+    expect(await readFile(join(worktreePath, 'seed.txt'), 'utf8')).toBe('seed\n')
   })
 
   it('sweeps trash an older release left behind', async () => {

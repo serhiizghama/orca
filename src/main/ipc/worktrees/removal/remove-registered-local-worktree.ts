@@ -11,10 +11,7 @@ import type { ExecutionHostId } from '../../../../shared/execution-host/executio
 import type { RemoveWorktreeResult } from '../../../../shared/worktree/create-types'
 import type { GitPushTarget } from '../../../../shared/worktree/types'
 import type { LocalProjectWorktreeGitOptions } from '../../../workspaces/execution-host/project-runtime-git-options'
-import {
-  removeMissingWorktreeRegistration,
-  removeWorktree
-} from '../../../git/worktrees/removal/worktree-removal'
+import { removeWorktree } from '../../../git/worktrees/removal/worktree-removal'
 import { cleanupLocalOrphanedWorktreeDirectory } from '../../../workspaces/removal/local-orphaned-worktree-cleanup'
 import { recoverPartialLocalWorktreeRemoval } from '../../../workspaces/removal/local-worktree-removal-recovery'
 import { withWorktreeRemoveStageSpan } from '../../../observability/instrumentation'
@@ -208,11 +205,6 @@ export async function removeRegisteredLocalWorktree(
               guard.markerOptions,
               onTrashed
             )
-            await removeMissingWorktreeRegistration(
-              repo.path,
-              canonicalWorktreePath,
-              localWorktreeGitOptions
-            ).catch(() => {})
             skipPurge = await checkReplacedAfterTrash()
             if (!skipPurge) {
               await purgeRemoved(false)

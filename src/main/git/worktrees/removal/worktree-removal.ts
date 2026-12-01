@@ -7,13 +7,11 @@ import { removeUnregisteredHostCheckout } from '../../../filesystem/host-tree-re
 import { withSpan } from '../../../observability/tracer'
 import { parseWslPath } from '../../../wsl/filesystem/unc-path-access'
 import { gitExecFileAsync } from '../../command-runner/git-exec-file'
-import { pendingWslDriveCheckoutGitRouting } from '../../command-runner/host-routing/wsl-drive-checkout-git-routing'
 import { runWithGitReadCacheInvalidation } from '../../source-control/git-read-cache-invalidation'
 import { deleteBranchAfterWorktreeRemoval } from './worktree-branch-removal'
 import { invalidateWslLinkedWorktreeGitRouting } from '../../command-runner/host-routing/wsl-linked-worktree-git-routing'
 
 import {
-  type GitWorktreeExecOptions,
   type RemoveWorktreeOptions,
   getErrorCode,
   gitExecOptions,
@@ -25,9 +23,6 @@ import { bumpWorktreeScanGeneration, listWorktrees } from '../catalog/worktree-s
 import { invalidateSparseCheckoutState } from '../sparse-checkout/worktree-sparse-checkout-cache'
 import { runUnderWorktreeDeleteLimit } from './worktree-delete-limit'
 import { removeWindowsCheckout, usesNativeWindowsRemoval } from './windows-worktree-removal'
-import { listWorktreesStrict } from '../catalog/worktree-listing'
-import { isWorktreePathMissing } from '../../../workspaces/removal/worktree-removal-safety'
-import { getLocalWorktreePathAccess } from '../../../workspaces/removal/local-worktree-filesystem'
 import { runKeyedSerializedOperation } from '../../../../shared/concurrency/keyed-serialized-operations'
 
 const branchCleanupQueueByRepo = new Map<string, Promise<void>>()
@@ -85,13 +80,10 @@ async function performRemoveWorktree(
 
   // Avoid default deadlines during large deletes; preserve Windows long-path support used at creation.
   const longPathArgs = windowsLongPathGitArgs(repoPath)
-  const finalizationOptions = {
+  const execOptions = {
     ...gitExecOptions(repoPath, options),
     ...gitEnvWithoutYesNoPrompt(),
-    admissionExempt: true as const
-  }
-  const execOptions = {
-    ...finalizationOptions,
+    admissionExempt: true as const,
     ...(options.checkoutDeleteSignal ? { signal: options.checkoutDeleteSignal } : {})
   }
   const args = [...longPathArgs, 'worktree', 'remove']
@@ -103,26 +95,12 @@ async function performRemoveWorktree(
     // Inside the slot: a checkout swapped in while this request queued must still be refused.
     await options.beforeCheckoutDelete?.()
     if (usesNativeWindowsRemoval(worktreePath, options)) {
+      // Leave the now-missing admin record to Git's expiry; a follow-up `git worktree remove`
+      // could delete a checkout that reappears at the same path.
       await removeWindowsCheckout(repoPath, worktreePath, force, {
         ...options,
         knownRemovedWorktree: removedWorktree
       })
-      // Release only this administrative entry, and never override a newly acquired Git lock.
-      if (
-        (await listWorktreesStrict(repoPath, options)).some((row) =>
-          areWorktreePathsEqual(row.path, worktreePath)
-        )
-      ) {
-        if (!(await isWorktreePathMissing(worktreePath))) {
-          throw new Error(
-            `Worktree path appeared during deletion: ${worktreePath}. Retry deletion.`
-          )
-        }
-        await gitExecFileAsync(
-          [...longPathArgs, 'worktree', 'remove', '--force', '--', worktreePath],
-          finalizationOptions
-        )
-      }
     } else {
       await gitExecFileAsync(args, execOptions)
       await removeCheckoutLeftByGit(worktreePath, options)
@@ -153,26 +131,7 @@ function deleteBranchOfRemovedWorktree(
   )
 }
 
-/** Unregisters one worktree whose path is already gone, without touching other worktrees, dirty files, or locks. */
-export async function removeMissingWorktreeRegistration(
-  repoPath: string,
-  worktreePath: string,
-  options: GitWorktreeExecOptions = {}
-): Promise<void> {
-  const args = [...windowsLongPathGitArgs(repoPath), 'worktree', 'remove', '--', worktreePath]
-  const execOptions = {
-    ...gitExecOptions(repoPath, options),
-    ...gitEnvWithoutYesNoPrompt()
-  }
-  await pendingWslDriveCheckoutGitRouting(args, execOptions)
-  const access = getLocalWorktreePathAccess(options, worktreePath)
-  if (!(await isWorktreePathMissing(worktreePath, access.statPath))) {
-    throw new Error(`Worktree path appeared during deletion: ${worktreePath}. Retry deletion.`)
-  }
-  await gitExecFileAsync(args, execOptions)
-}
-
-/** Unregister a stale worktree entry and clean up the branch only after the caller verifies the checkout is gone. */
+/** Clean up the branch after the caller verifies the checkout is gone, leaving any missing record to Git's expiry. */
 export async function finishUnregisteredWorktreeRemoval(
   repoPath: string,
   worktreePath: string,
@@ -193,10 +152,6 @@ export async function finishUnregisteredWorktreeRemoval(
   })
   try {
     await assertCheckoutGone()
-    await removeMissingWorktreeRegistration(repoPath, worktreePath, options).catch(
-      (error: unknown) =>
-        console.warn(`[git] targeted worktree remove failed for ${worktreePath}`, error)
-    )
     return await deleteBranchOfUnregisteredWorktree(repoPath, worktreePath, branch, options)
   } finally {
     await Promise.all(writers)

@@ -14,10 +14,7 @@ import {
   normalizeLocalBranchRef,
   type GitWorktreeExecOptions
 } from '../../git/worktrees/worktree-operation-options'
-import {
-  deleteBranchOfUnregisteredWorktree,
-  removeMissingWorktreeRegistration
-} from '../../git/worktrees/removal/worktree-removal'
+import { deleteBranchOfUnregisteredWorktree } from '../../git/worktrees/removal/worktree-removal'
 import { getLocalWorktreePathAccess, removeLocalWorktreePath } from './local-worktree-filesystem'
 import { readCheckoutMarkerState, readCheckoutRootState } from './worktree-removal-gitdir-identity'
 import {
@@ -75,35 +72,6 @@ function preservedBranchResult(
   }
 }
 
-function staleRegistrationRecoveryError(error: unknown, canonicalWorktreePath: string): Error {
-  return new Error(
-    `${formatWorktreeRemovalError(
-      error,
-      canonicalWorktreePath,
-      true
-    )} Git still has stale worktree registration. Retry deletion after resolving the Git registration error.`
-  )
-}
-
-async function verifyGitWorktreeRegistrationRemoved(
-  repoPath: string,
-  localWorktreeGitOptions: GitWorktreeExecOptions,
-  canonicalWorktreePath: string
-): Promise<void> {
-  try {
-    const remainingWorktrees = await listWorktreesStrict(repoPath, localWorktreeGitOptions)
-    if (
-      remainingWorktrees.some((worktree) =>
-        areWorktreePathsEqual(worktree.path, canonicalWorktreePath)
-      )
-    ) {
-      throw new Error('Git still reports the worktree registration after cleanup.')
-    }
-  } catch (error) {
-    throw staleRegistrationRecoveryError(error, canonicalWorktreePath)
-  }
-}
-
 export function staleExistingWorktreeGuidance(worktreePath: string): string {
   return `Worktree at ${worktreePath} still exists on disk without a valid .git link. Run 'git worktree repair', or 'git worktree prune' if the folder is no longer a worktree.`
 }
@@ -121,33 +89,9 @@ export async function removeStaleLocalWorktreeRegistration(
     throw new Error(staleExistingWorktreeGuidance(args.canonicalWorktreePath))
   }
 
-  let result: RemoveWorktreeResult | undefined
-  let removalError: unknown
-  try {
-    await removeMissingWorktreeRegistration(
-      args.repoPath,
-      args.canonicalWorktreePath,
-      args.localWorktreeGitOptions
-    )
-    result = preservedBranchResult(args.registeredWorktree, args.deleteBranch)
-  } catch (error) {
-    removalError = error
-  }
-
-  // Targeted remove respects locks acquired after listing; verify the row is gone.
-  try {
-    await verifyGitWorktreeRegistrationRemoved(
-      args.repoPath,
-      args.localWorktreeGitOptions,
-      args.canonicalWorktreePath
-    )
-  } catch (verificationError) {
-    throw removalError
-      ? staleRegistrationRecoveryError(removalError, args.canonicalWorktreePath)
-      : verificationError
-  }
-  // Preserve the branch when Git may have detached the row before reporting a filesystem error.
-  return result ?? preservedBranchResult(args.registeredWorktree, args.deleteBranch)
+  // Leave the missing admin record to Git's expiry; running `git worktree remove` could delete a
+  // checkout that reappears at the same path.
+  return preservedBranchResult(args.registeredWorktree, args.deleteBranch)
 }
 
 export async function recoverPartialLocalWorktreeRemoval(

@@ -13,10 +13,7 @@ import type { ArchiveHookOverride } from '../../../../shared/worktree/removal/ar
 import { gateWorktreeRemovalOnArchiveHook } from '../../../workspaces/removal/worktree-archive-hook-gate'
 import type { Repo } from '../../../../shared/repository/repo-types'
 import type { LocalProjectWorktreeGitOptions } from '../../../workspaces/execution-host/project-runtime-git-options'
-import {
-  removeMissingWorktreeRegistration,
-  removeWorktree
-} from '../../../git/worktrees/removal/worktree-removal'
+import { removeWorktree } from '../../../git/worktrees/removal/worktree-removal'
 import { runHook, getEffectiveHooks } from '../../../workspace-hooks/hooks'
 import { removeWorktreeLinkedPaths } from '../../../ipc/worktrees/linked-paths/worktree-symlinks'
 import { getWorktreeSharedLinkPaths } from '../../../git/worktrees/content-paths/worktree-shared-directories'
@@ -284,9 +281,6 @@ export async function finishRuntimeLocalWorktreeRemoval(
           checkoutDeleteSignal,
           markerOptions,
           onTrashed
-        )
-        await removeMissingWorktreeRegistration(repo.path, canonicalPath, localOptions).catch(
-          () => {}
         )
         skipPurge = await checkReplacedAfterTrash()
         if (!skipPurge) {
